@@ -26,6 +26,8 @@ A practical, easy-to-remember guide to Node.js interview questions. Every answer
 13. [Explain the purpose of the File System (fs) module.](#13-explain-the-purpose-of-the-file-system-fs-module)
 14. [What is the Buffer class in Node.js?](#14-what-is-the-buffer-class-in-nodejs)
 15. [What are streams in Node.js and what types are available?](#15-what-are-streams-in-nodejs-and-what-types-are-available)
+16. [What is an error-first callback function?](#16-what-is-an-error-first-callback-function)
+17. [What is the event loop and what is its workflow?](#17-what-is-the-event-loop-and-what-is-its-workflow)
 
 ---
 
@@ -1012,5 +1014,168 @@ pipeline(process.stdin, upperCase, process.stdout, (err) => {
 - "Why use streams?" → **memory efficiency** and **time efficiency** (start processing immediately).
 - Many core objects are streams already: `req`, `res`, `process.stdin`, `process.stdout`, sockets.
 - Readable streams are also **async iterable**: `for await (const chunk of stream) { ... }`.
+
+---
+
+## 16. What is an error-first callback function?
+
+An **error-first callback** is a Node.js convention where the **first parameter of a callback is reserved for an error object**, and the actual result comes after it: `callback(err, data)`.
+
+- If the operation **succeeds**, `err` is `null` (or `undefined`) and the result is in the following arguments.
+- If the operation **fails**, `err` holds an `Error` object describing what went wrong, and the result arguments should be ignored.
+
+Because every async API follows the same shape, error handling is **consistent and predictable** across the whole ecosystem.
+
+### Real-Time Analogy: The Courier Delivery Slip
+
+When a courier comes back, the **first line on the slip** is always "Delivery problem?" If it says *"No"*, you read the rest of the slip for your package. If it says *"Yes – address not found"*, you deal with that problem first and don't look for a package that isn't there.
+
+### Real-World Production Example
+
+An API endpoint reads a user's uploaded config file with `fs.readFile`. If the file is missing (`ENOENT`) or unreadable (`EACCES`), the callback receives `err`, and the handler returns a proper `404`/`500` response instead of crashing the server with `undefined` data.
+
+### Code Example: Using an Error-First Callback
+
+```javascript
+const fs = require('node:fs');
+
+fs.readFile('config.json', 'utf8', (err, data) => {
+  if (err) {
+    // Always check the error first – and return so the success code doesn't run
+    console.error('Could not read file:', err.code); // e.g. ENOENT
+    return;
+  }
+  console.log('File contents:', data);
+});
+```
+
+### Code Example: Writing Your Own
+
+```javascript
+function divide(a, b, callback) {
+  // Keep it async so callers always get consistent behavior
+  process.nextTick(() => {
+    if (b === 0) {
+      return callback(new Error('Cannot divide by zero'));
+    }
+    callback(null, a / b);
+  });
+}
+
+divide(10, 2, (err, result) => {
+  if (err) return console.error(err.message);
+  console.log(result); // 5
+});
+```
+
+### Converting to Promises
+
+```javascript
+const { promisify } = require('node:util');
+const fs = require('node:fs');
+
+const readFileAsync = promisify(fs.readFile); // works because fs.readFile is error-first
+
+async function main() {
+  try {
+    const data = await readFileAsync('config.json', 'utf8');
+    console.log(data);
+  } catch (err) {
+    console.error(err.code);
+  }
+}
+main();
+```
+
+### Interview Tips
+
+- **Why error first?** It forces developers to think about failure, and it's position-based so it never clashes with however many result values follow.
+- `try/catch` **cannot** catch errors from async callbacks—that's exactly why the error is passed as an argument instead of thrown.
+- Always `return` after handling the error; otherwise the success logic runs too.
+- Pass real `Error` objects (not strings) so you keep the stack trace.
+- Too many nested callbacks lead to **"callback hell"**—modern code uses `util.promisify`, `fs/promises`, and `async/await` instead.
+
+---
+
+## 17. What is the event loop and what is its workflow?
+
+The **event loop** is the concurrency mechanism that lets a **single-threaded** JavaScript runtime handle asynchronous I/O. It repeatedly takes tasks from queues and runs them **whenever the call stack is empty**. (For the Node.js-specific phases in depth, see [Question 9](#9-what-is-the-event-loop-in-nodejs).)
+
+### Core Components
+
+| Component | What it holds |
+| --- | --- |
+| **Call stack** | The function currently being executed (synchronous code) |
+| **Macrotask queue** | `setTimeout`, `setInterval`, I/O callbacks, `setImmediate` (Node), UI events (browser) |
+| **Microtask queue** | Promise callbacks (`.then`, `await`), `queueMicrotask`; in Node, `process.nextTick` runs even before these |
+| **Render step** (browser only) | Style, layout, and paint between tasks |
+
+### Real-Time Analogy: The Chef with Order Tickets
+
+A single chef (the call stack) cooks one dish at a time. New orders are pinned on a **ticket rail** (macrotask queue). After finishing each dish, the chef first handles every **quick follow-up note** stuck to the counter—"add extra sauce", "plate the dessert" (microtasks)—before pulling the next ticket off the rail. If one dish takes an hour (a long synchronous task), every other order waits.
+
+### Real-World Production Example
+
+A Node.js API server receives a request, starts a database query, and returns to the loop immediately. While the query runs, the loop handles other requests. When the result arrives, its callback is queued, and the loop runs it as soon as the stack is free. If someone adds a heavy synchronous JSON parse or image resize in a handler, **all** requests stall—which is why CPU work is moved to worker threads.
+
+### The Workflow (Step by Step)
+
+```text
+1. Run all synchronous code until the call stack is empty
+2. Pick the next macrotask and run it to completion
+3. Drain the ENTIRE microtask queue (including microtasks added while draining)
+4. (Browser) Render/update the screen if needed
+5. Go back to step 2
+```
+
+**Node.js specifics:** Node uses **libuv phases** — timers → pending callbacks → idle/prepare → poll → check → close callbacks. `setTimeout` runs in the **timers** phase, `setImmediate` in the **check** phase, and `process.nextTick` runs **before** Promise microtasks.
+
+### Code Example: Macrotasks vs. Microtasks
+
+```javascript
+console.log('1. sync start');
+
+setTimeout(() => console.log('5. macrotask: setTimeout'), 0);
+
+Promise.resolve()
+  .then(() => console.log('3. microtask: promise 1'))
+  .then(() => console.log('4. microtask: promise 2'));
+
+process.nextTick(() => console.log('2b. nextTick'));
+
+console.log('2a. sync end');
+```
+
+**Output:**
+
+```text
+1. sync start
+2a. sync end
+2b. nextTick
+3. microtask: promise 1
+4. microtask: promise 2
+5. macrotask: setTimeout
+```
+
+The whole microtask queue (both promise steps) drains before the timer gets a turn.
+
+### Important Guarantees
+
+- Microtasks run **immediately after the current task** and **before the next macrotask**.
+- Because the microtask queue is drained completely, an endless chain of Promises (or recursive `process.nextTick`) can **starve** I/O and, in browsers, rendering.
+- A **long-running task blocks the loop** and freezes the application—no requests are served, no UI updates happen.
+
+### Practical Implications
+
+- Keep each task **short**; split large loops into chunks (e.g., with `setImmediate`).
+- Prefer **async I/O** APIs over sync ones (`fs.promises.readFile` over `fs.readFileSync`).
+- Use microtasks for small, ordered follow-ups—not for heavy work.
+- Offload CPU-heavy work to **worker threads** (Node) or **Web Workers** (browser).
+
+### Interview Tips
+
+- Order to remember: **sync code → `process.nextTick` → Promises → timers/I/O/`setImmediate`**.
+- `setTimeout(fn, 0)` does **not** run immediately; it waits for the stack to clear and all microtasks to drain.
+- The event loop is provided by **libuv** in Node and by the **browser engine** in the browser—not by V8.
 
 ---
